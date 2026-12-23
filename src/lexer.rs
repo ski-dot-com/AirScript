@@ -1,10 +1,10 @@
-use std::rc::Rc;
+use std::{fmt::Display, rc::Rc, result::Result};
 
 use logos::{Logos, Skip};
 
 #[derive(Logos, Debug, PartialEq, Clone)]
 #[logos(skip r"[ \t\f]+")]
-#[logos(extras = Extras)]
+#[logos(extras = Extras, error=String)]
 pub enum Token {
     #[token("#")]
     Hash,
@@ -88,16 +88,17 @@ pub enum Token {
     #[regex(r"0x[0-9a-fA-F]+\.[0-9a-fA-F]+([pP][+-]?[0-9]+)?", |x| hexfloat2::parse::<f64>(x.slice()).ok())]
     #[regex(r"[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?", |x| x.slice().parse::<f64>().ok())]
     FloatLiteral(f64),
-    #[regex(r#""([^"\\\n]|\\[^\n])*"#)]
-    #[regex(r#"'([^'\\\n]|\\[^\n])*'"#)]
-    StringLiteral,
-    #[regex(r#""""([^\\]|\\)*?""""#, string_literal_callback)]
-    #[regex(r#"'''([^\\]|\\)*?'''"#, string_literal_callback)]
-    MultilineStringLiteral,
-    #[regex(r"[\p{alpha}_][\p{alpha}\p{N}_]*")]
-    Identifier,
+    #[regex(r#""([^"\\\n]|\\[^\n])*""#, string_literal_callback)]
+    #[regex(r#"'([^'\\\n]|\\[^\n])*'"#, string_literal_callback)]
+    StringLiteral(String),
+    #[regex(r#""""([^\\]|\\)*?""""#, multiline_string_literal_callback)]
+    #[regex(r#"'''([^\\]|\\)*?'''"#, multiline_string_literal_callback)]
+    MultilineStringLiteral(String),
+    #[regex(r"[\p{alpha}_][\p{alpha}\p{N}_]*", |x| x.slice().to_string())]
+    Identifier(String),
     #[regex(r"\r?\n", newline_callback)]
     Newline,
+    EOF,
 }
 
 fn newline_callback(lexer: &mut logos::Lexer<Token>) -> Skip {
@@ -109,7 +110,7 @@ fn newline_callback(lexer: &mut logos::Lexer<Token>) -> Skip {
         };
         Skip
 }
-fn string_literal_callback(lexer: &mut logos::Lexer<Token>) -> () {
+fn multiline_string_literal_callback(lexer: &mut logos::Lexer<Token>) -> Result<String, String> {
     let src = &lexer.source()[lexer.span().start..lexer.span().end];
     if let Some(last_newline) = src.rfind('\n') {
         lexer.extras = Extras {
@@ -119,6 +120,87 @@ fn string_literal_callback(lexer: &mut logos::Lexer<Token>) -> () {
             old_last_newline_index: lexer.extras.last_newline_index
         }; // (lexer.extras.0 + src.matches('\n').count(), last_newline + 1)
     }
+    let unescaped = string_literal_unescape(&src[3..src.len() - 3])?;
+    Ok(unescaped)
+}
+fn string_literal_callback(lexer: &mut logos::Lexer<Token>) -> Result<String, String> {
+    let src = &lexer.source()[lexer.span().start..lexer.span().end];
+    let unescaped = string_literal_unescape(&src[1..src.len() - 1])?;
+    Ok(unescaped)
+}
+fn string_literal_unescape(s: &str) -> Result<String, String> {
+    let mut result = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(escaped) = chars.next() {
+                match escaped {
+                    'n' => result.push('\n'),
+                    'r' => result.push('\r'),
+                    't' => result.push('\t'),
+                    'a' => result.push('\x07'),
+                    'b' => result.push('\x08'),
+                    'e' => result.push('\x1B'),
+                    'f' => result.push('\x0C'),
+                    'v' => result.push('\x0B'),
+                    '0' => result.push('\0'),
+                    'x' => {
+                        let hex_digits: String = chars.by_ref().take(2).collect();
+                        if hex_digits.len() == 2 {
+                            if let Ok(value) = u8::from_str_radix(&hex_digits, 16) {
+                                result.push(value as char);
+                            } else {
+                                return Err(format!("「\\x{}」は16進数エスケープシーケンスとして無効です。「{}」を16進数として解釈できません。", hex_digits, hex_digits));
+                            }
+                        } else {
+                            return Err(format!("「\\x{}」は16進数エスケープシーケンスとして無効です。後ろに2桁の16進数が必要です。", hex_digits));
+                        }
+                    },
+                    'u' => {
+                        let hex_digits: String = chars.by_ref().take(4).collect();
+                        if hex_digits.len() == 4 {
+                            if let Ok(value) = u16::from_str_radix(&hex_digits, 16) {
+                                if let Some(ch) = std::char::from_u32(value as u32) {
+                                    result.push(ch);
+                                } else {
+                                    return Err(format!("「\\u{}」はUnicodeエスケープシーケンスとして無効です。「{}」は有効なUnicodeスカラー値ではありません。", hex_digits, value));
+                                }
+                            } else {
+                                return Err(format!("「\\u{}」はUnicodeエスケープシーケンスとして無効です。「{}」を16進数として解釈できません。", hex_digits, hex_digits));
+                            }
+                        } else {
+                            return Err(format!("「\\u{}」はUnicodeエスケープシーケンスとして無効です。後ろに4桁の16進数が必要です。", hex_digits));
+                        }
+                    },
+                    'U' => {
+                        let hex_digits: String = chars.by_ref().take(8).collect();
+                        if hex_digits.len() == 8 {
+                            if let Ok(value) = u32::from_str_radix(&hex_digits, 16) {
+                                if let Some(ch) = std::char::from_u32(value) {
+                                    result.push(ch);
+                                } else {
+                                    return Err(format!("「\\U{}」はUnicodeエスケープシーケンスとして無効です。「{}」は有効なUnicodeスカラー値ではありません。", hex_digits, value));
+                                }
+                            } else {
+                                return Err(format!("「\\U{}」はUnicodeエスケープシーケンスとして無効です。「{}」を16進数として解釈できません。", hex_digits, hex_digits));
+                            }
+                        } else {
+                            return Err(format!("「\\U{}」はUnicodeエスケープシーケンスとして無効です。後ろに8桁の16進数が必要です。", hex_digits));
+                        }
+                    },
+                    '\\' => result.push('\\'),
+                    '"' => result.push('"'),
+                    '\'' => result.push('\''),
+                    _ => result.push(escaped),
+                }
+            } else {
+                return Err("「\\」の後ろにエスケープ文字が必要です。".to_string());
+            }
+        } else {
+            result.push(c);
+        }
+    }
+    Ok(result)
 }
 
 pub struct Extras {
@@ -142,11 +224,17 @@ pub struct Position {
     pub line: usize,
     pub column: usize,
 }
+impl Display for Position {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "({}, {})", self.line, self.column)
+    }
+}
 #[derive(Clone)]
 pub struct TokenItem {
     pub token: Token,
     pub start: Position,
     pub end: Position,
+    pub string: String,
 }
 
 #[derive(Clone)]
@@ -165,13 +253,13 @@ impl TokenStream {
                     if matches!(token, Token::Newline) {
                         continue;
                     }
-                    let start_line = if matches!(token, Token::MultilineStringLiteral) {
+                    let start_line = if matches!(token, Token::MultilineStringLiteral(_)) {
                         lexer.extras.old_line
                     } else {
                         lexer.extras.line
                     };
                     let span = lexer.span();
-                    let start_column = source[(if matches!(token, Token::MultilineStringLiteral) {
+                    let start_column = source[(if matches!(token, Token::MultilineStringLiteral(_)) {
                         lexer.extras.old_last_newline_index
                     } else {
                         lexer.extras.last_newline_index
@@ -181,20 +269,27 @@ impl TokenStream {
                         token,
                         start: Position { line: start_line, column: start_column },
                         end: Position { line: lexer.extras.line, column: end_column },
+                        string: source[span.start..span.end].to_string(),
                     });
                 }
-                Err(_) => {
+                Err(value) => {
                     let line = lexer.extras.line;
                     let column = source[lexer.extras.last_newline_index..lexer.span().start].chars().count()+1;
                     Err(format!(
-                        "({}行目, {}列目) 「{}」を解釈できませんでした。",
+                        "({}行目, {}列目): {}",
                         line,
                         column,
-                        &source[lexer.span().start..lexer.span().end]
+                        value
                     ))?;
                 }
             }
         }
+        tokens.push(TokenItem {
+            token: Token::EOF,
+            start: Position { line: lexer.extras.line, column: source[lexer.extras.last_newline_index..].chars().count()+1 },
+            end: Position { line: lexer.extras.line, column: source[lexer.extras.last_newline_index..].chars().count()+1 },
+            string: "".to_string(),
+        });
         Ok(TokenStream { tokens: Rc::new(tokens), position: 0 })
     }
 
@@ -221,6 +316,9 @@ impl TokenStream {
     pub fn reset(&mut self) {
         self.position = 0;
     }
+    pub fn has_cur_or_after(&self, token: &Token) -> bool {
+        self.tokens[self.position..].iter().any(|t| &t.token == token)
+    }
 }
 
 #[cfg(test)]
@@ -231,18 +329,18 @@ mod tests {
     fn test_tokenizer_simple() {
         let source = "#let x = 5;";
         let token_stream = TokenStream::tokenize(source).unwrap();
-        assert_eq!(token_stream.tokens.len(), 6);
+        assert_eq!(token_stream.tokens.len(), 7);
         assert_eq!(token_stream.tokens[0].token, Token::Hash);
         assert_eq!(token_stream.tokens[0].start.line, 1);
         assert_eq!(token_stream.tokens[0].start.column, 1);
         assert_eq!(token_stream.tokens[0].end.line, 1);
         assert_eq!(token_stream.tokens[0].end.column, 1);
-        assert_eq!(token_stream.tokens[1].token, Token::Identifier);
+        assert_eq!(token_stream.tokens[1].token, Token::Identifier("let".to_string()));
         assert_eq!(token_stream.tokens[1].start.line, 1);
         assert_eq!(token_stream.tokens[1].start.column, 2);
         assert_eq!(token_stream.tokens[1].end.line, 1);
         assert_eq!(token_stream.tokens[1].end.column, 4);
-        assert_eq!(token_stream.tokens[2].token, Token::Identifier);
+        assert_eq!(token_stream.tokens[2].token, Token::Identifier("x".to_string()));
         assert_eq!(token_stream.tokens[2].start.line, 1);
         assert_eq!(token_stream.tokens[2].start.column, 6);
         assert_eq!(token_stream.tokens[2].end.line, 1);
@@ -262,6 +360,11 @@ mod tests {
         assert_eq!(token_stream.tokens[5].start.column, 11);
         assert_eq!(token_stream.tokens[5].end.line, 1);
         assert_eq!(token_stream.tokens[5].end.column, 11);
+        assert_eq!(token_stream.tokens[6].token, Token::EOF);
+        assert_eq!(token_stream.tokens[6].start.line, 1);
+        assert_eq!(token_stream.tokens[6].start.column, 12);
+        assert_eq!(token_stream.tokens[6].end.line, 1);
+        assert_eq!(token_stream.tokens[6].end.column, 12);
     }
 
     #[test]
@@ -270,14 +373,14 @@ mod tests {
 #let y = 10; """multi
 line""""#;
         let token_stream = TokenStream::tokenize(source).unwrap();
-        assert_eq!(token_stream.tokens.len(), 13);
+        assert_eq!(token_stream.tokens.len(), 14);
         assert_eq!(token_stream.tokens[0].token, Token::Hash);
         assert_eq!(token_stream.tokens[0].start.line, 1);
         assert_eq!(token_stream.tokens[0].start.column, 1);
         assert_eq!(token_stream.tokens[6].token, Token::Hash);
         assert_eq!(token_stream.tokens[6].start.line, 2);
         assert_eq!(token_stream.tokens[6].start.column, 1);
-        assert_eq!(token_stream.tokens[12].token, Token::MultilineStringLiteral);
+        assert_eq!(token_stream.tokens[12].token, Token::MultilineStringLiteral("multi\nline".to_string()));
         assert_eq!(token_stream.tokens[12].start.line, 2);
         assert_eq!(token_stream.tokens[12].start.column, 14);
         assert_eq!(token_stream.tokens[12].end.line, 3);
@@ -288,14 +391,14 @@ line""""#;
     fn test_tokenizer_multibyte() {
         let source = "#let 変数 = 5;";
         let token_stream = TokenStream::tokenize(source).unwrap();
-        assert_eq!(token_stream.tokens.len(), 6);
+        assert_eq!(token_stream.tokens.len(), 7);
         assert_eq!(token_stream.tokens[0].token, Token::Hash);
         assert_eq!(token_stream.tokens[0].start.line, 1);
         assert_eq!(token_stream.tokens[0].start.column, 1);
-        assert_eq!(token_stream.tokens[1].token, Token::Identifier);
+        assert_eq!(token_stream.tokens[1].token, Token::Identifier("let".to_string()));
         assert_eq!(token_stream.tokens[1].start.line, 1);
         assert_eq!(token_stream.tokens[1].start.column, 2);
-        assert_eq!(token_stream.tokens[2].token, Token::Identifier);
+        assert_eq!(token_stream.tokens[2].token, Token::Identifier("変数".to_string()));
         assert_eq!(token_stream.tokens[2].start.line, 1);
         assert_eq!(token_stream.tokens[2].start.column, 6); 
         assert_eq!(token_stream.tokens[2].end.line, 1);
@@ -311,6 +414,6 @@ line""""#;
             0x1 0b1 0o1 1 0x1.0p0 1.0e0 "string" 'string' """multi\nline""" '''multi\nline''' identifier
         "#;
         let token_stream = TokenStream::tokenize(source).unwrap();
-        assert_eq!(token_stream.tokens.len(), 48);
+        assert_eq!(token_stream.tokens.len(), 49);
     }
 }

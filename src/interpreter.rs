@@ -6,12 +6,15 @@ pub enum InnerValue {
     Float(f64),
     Str(String),
     Bool(bool),
+    Symbol(String),
     None,
     List(Vec<InnerValue>),
     Object(Rc<RefCell<Object>>),
     BuiltinFunction(&'static str, fn(Vec<InnerValue>) -> InnerValue),
     BuiltinMethod(&'static str, fn(Rc<RefCell<Object>>, Vec<InnerValue>) -> InnerValue),
     BindedBuiltinMethod(&'static str, Rc<RefCell<Object>>, fn(Rc<RefCell<Object>>, Vec<InnerValue>) -> InnerValue),
+    LooseList(Vec<InnerValue>),
+    Pair(Box<InnerValue>, Box<InnerValue>),
 }
 
 pub struct Object {
