@@ -48,8 +48,6 @@ pub enum Token {
     FatArrow,
     #[token("->")]
     ThinArrow,
-    #[token("**")]
-    Power,
     #[token("+")]
     Plus,
     #[token("-")]
@@ -102,13 +100,13 @@ pub enum Token {
 }
 
 fn newline_callback(lexer: &mut logos::Lexer<Token>) -> Skip {
-        lexer.extras = Extras {
-            line: lexer.extras.line + 1,
-            last_newline_index: lexer.span().end,
-            old_line: lexer.extras.line,
-            old_last_newline_index: lexer.extras.last_newline_index
-        };
-        Skip
+    lexer.extras = Extras {
+        line: lexer.extras.line + 1,
+        last_newline_index: lexer.span().end,
+        old_line: lexer.extras.line,
+        old_last_newline_index: lexer.extras.last_newline_index
+    };
+    Skip
 }
 fn multiline_string_literal_callback(lexer: &mut logos::Lexer<Token>) -> Result<String, String> {
     let src = &lexer.source()[lexer.span().start..lexer.span().end];
@@ -128,6 +126,20 @@ fn string_literal_callback(lexer: &mut logos::Lexer<Token>) -> Result<String, St
     let unescaped = string_literal_unescape(&src[1..src.len() - 1])?;
     Ok(unescaped)
 }
+pub const ESCAPE_SEQUENCES_FOR_DISPLAY: &[(char, char)] = &[
+    ('n', '\n'),
+    ('r', '\r'),
+    ('t', '\t'),
+    ('a', '\x07'),
+    ('b', '\x08'),
+    ('e', '\x1B'),
+    ('f', '\x0C'),
+    ('v', '\x0B'),
+    ('0', '\0'),
+    ('\\', '\\'),
+    ('"', '"'),
+];
+
 fn string_literal_unescape(s: &str) -> Result<String, String> {
     let mut result = String::new();
     let mut chars = s.chars();
@@ -135,15 +147,6 @@ fn string_literal_unescape(s: &str) -> Result<String, String> {
         if c == '\\' {
             if let Some(escaped) = chars.next() {
                 match escaped {
-                    'n' => result.push('\n'),
-                    'r' => result.push('\r'),
-                    't' => result.push('\t'),
-                    'a' => result.push('\x07'),
-                    'b' => result.push('\x08'),
-                    'e' => result.push('\x1B'),
-                    'f' => result.push('\x0C'),
-                    'v' => result.push('\x0B'),
-                    '0' => result.push('\0'),
                     'x' => {
                         let hex_digits: String = chars.by_ref().take(2).collect();
                         if hex_digits.len() == 2 {
@@ -188,10 +191,14 @@ fn string_literal_unescape(s: &str) -> Result<String, String> {
                             return Err(format!("「\\U{}」はUnicodeエスケープシーケンスとして無効です。後ろに8桁の16進数が必要です。", hex_digits));
                         }
                     },
-                    '\\' => result.push('\\'),
-                    '"' => result.push('"'),
                     '\'' => result.push('\''),
-                    _ => result.push(escaped),
+                    c => {
+                        if let Some((_, replacement)) = ESCAPE_SEQUENCES_FOR_DISPLAY.iter().find(|(seq, _)| *seq == c) {
+                            result.push(*replacement);
+                        } else {
+                            return Err(format!("「\\{}」は無効なエスケープシーケンスです。", c));
+                        }
+                    }
                 }
             } else {
                 return Err("「\\」の後ろにエスケープ文字が必要です。".to_string());
@@ -319,6 +326,9 @@ impl TokenStream {
     pub fn has_cur_or_after(&self, token: &Token) -> bool {
         self.tokens[self.position..].iter().any(|t| &t.token == token)
     }
+    pub fn new(tokens: Vec<TokenItem>) -> Self {
+        TokenStream { tokens: Rc::new(tokens), position: 0 }
+    }
 }
 
 #[cfg(test)]
@@ -414,6 +424,6 @@ line""""#;
             0x1 0b1 0o1 1 0x1.0p0 1.0e0 "string" 'string' """multi\nline""" '''multi\nline''' identifier
         "#;
         let token_stream = TokenStream::tokenize(source).unwrap();
-        assert_eq!(token_stream.tokens.len(), 49);
+        assert_eq!(token_stream.tokens.len(), 50);
     }
 }

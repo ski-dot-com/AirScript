@@ -98,6 +98,7 @@ pub enum AfterExprOper {
     CloseParen,
     CloseBracket,
     CloseBrace,
+    Comma,
 }
 
 pub fn get_after_expr_oper(token: &Token) -> Option<AfterExprOper> {
@@ -108,6 +109,7 @@ pub fn get_after_expr_oper(token: &Token) -> Option<AfterExprOper> {
         Token::Slash => Some(AfterExprOper::BinaryOp(BinaryOp::Divide)),
         Token::Percent => Some(AfterExprOper::BinaryOp(BinaryOp::Modulo)),
         Token::Colon => Some(AfterExprOper::BinaryOp(BinaryOp::Pair)),
+        Token::Comma => Some(AfterExprOper::Comma),
         _ => None,
     }
 }
@@ -205,6 +207,25 @@ fn check_oper_stack(oper_stack: &mut Vec<OperStackItem>, expr_stack: &mut Vec<As
         } else {
             break;
         }
+    }
+}
+
+fn is_expression_head(token: &Token) -> bool {
+    match token {
+        Token::Ampersand => true, // 参照の取得
+        Token::At => true, // 遅延評価
+        Token::Asterisk => true, // 参照の逆参照
+        Token::BoolNot => true, // !、論理否定
+        Token::Dollar => true, // 名前参照
+        Token::Ellipsis => true, // 展開
+        Token::FloatLiteral(_)|Token::StringLiteral(_)|Token::IntegerLiteral(_)|Token::MultilineStringLiteral(_) => true, //各種リテラル
+        Token::Hash => true, // キーワード参照
+        Token::Identifier(_) => true, // シンボルリテラル
+        Token::LeftBracket|Token::LeftBrace|Token::LeftParen => true, // 各種開き括弧
+        Token::Minus => true, // 単行マイナス
+        Token::Plus => true, // 単行プラス
+        Token::Tilde => true, // ビット反転
+        _ => false,
     }
 }
 
@@ -317,6 +338,17 @@ pub fn parse_expression(tokens: &mut TokenStream, terminating: bool) -> Result<A
                     }
                     tokens.next();
                 },
+                AfterExprOper::Comma => {
+                    check_oper_stack(&mut oper_stack, &mut expr_stack, Precedence::LooseList);
+                    tokens.next();
+                    if is_expression_head(&tokens.peek().unwrap().token) {
+                        oper_stack.push(OperStackItem::BinaryOp(BinaryOp::Pair));
+                        continue 'main;
+                    } else {
+                        let tmp = expr_stack.pop().unwrap();
+                        expr_stack.push(AstExpr::UnaryOp(UnaryOp::LooseListWrap, Box::new(tmp)));
+                    }
+                },
             }
         }
         if terminating {
@@ -357,4 +389,90 @@ pub fn parse_expression(tokens: &mut TokenStream, terminating: bool) -> Result<A
 }
 pub fn parse(tokens: &mut TokenStream) -> Result<AstExpr, ParseError> {
     parse_expression(tokens, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_parse_expression() {
+        // 優先順位のテスト①
+        let mut tokens = TokenStream::tokenize("1 + 2 * 3").unwrap();
+        let ast = parse_expression(&mut tokens, true).unwrap();
+        match ast {
+            AstExpr::BinaryOp(left, BinaryOp::Add, right) => {
+                match (*left, *right) {
+                    (AstExpr::IntLiteral(1), AstExpr::BinaryOp(left2, BinaryOp::Multiply, right2)) => {
+                        match (*left2, *right2) {
+                            (AstExpr::IntLiteral(2), AstExpr::IntLiteral(3)) => {
+                                // Test passed
+                            },
+                            _ => panic!("Unexpected right operand of multiplication"),
+                        }
+                    },
+                    _ => panic!("Unexpected right operand of addition"),
+                }
+            },
+            _ => panic!("Unexpected AST structure"),
+        }
+        // 優先順位のテスト②
+        let mut tokens = TokenStream::tokenize("1 * 2 + 3").unwrap();
+        let ast = parse_expression(&mut tokens, true).unwrap();
+        match ast {
+            AstExpr::BinaryOp(left, BinaryOp::Add, right) => {
+                match (*left, *right) {
+                    (AstExpr::BinaryOp(left2, BinaryOp::Multiply, right2), AstExpr::IntLiteral(3)) => {
+                        match (*left2, *right2) {
+                            (AstExpr::IntLiteral(1), AstExpr::IntLiteral(2)) => {
+                                // Test passed
+                            },
+                            _ => panic!("Unexpected left operand of multiplication"),
+                        }
+                    },
+                    _ => panic!("Unexpected left operand of addition"),
+                }
+            },
+            _ => panic!("Unexpected AST structure"),
+        }
+        
+        // 結合性のテスト①
+        let mut tokens = TokenStream::tokenize("1 + 2 + 3").unwrap();
+        let ast = parse_expression(&mut tokens, true).unwrap();
+        match ast {
+            AstExpr::BinaryOp(left, BinaryOp::Add, right) => {
+                match (*left, *right) {
+                    (AstExpr::BinaryOp(left2, BinaryOp::Add, right2), AstExpr::IntLiteral(3)) => {
+                        match (*left2, *right2) {
+                            (AstExpr::IntLiteral(1), AstExpr::IntLiteral(2)) => {
+                                // Test passed
+                            },
+                            _ => panic!("Unexpected left operand of addition"),
+                        }
+                    },
+                    _ => panic!("Unexpected left operand of addition"),
+                }
+            },
+            _ => panic!("Unexpected AST structure"),
+        }
+
+        // 結合性のテスト②
+        let mut tokens = TokenStream::tokenize("1 : 2 : 3").unwrap();
+        let ast = parse_expression(&mut tokens, true).unwrap();
+        match ast {
+            AstExpr::BinaryOp(left, BinaryOp::Pair, right) => {
+                match (*left, *right) {
+                    (AstExpr::IntLiteral(1), AstExpr::BinaryOp(left2, BinaryOp::Pair, right2)) => {
+                        match (*left2, *right2) {
+                            (AstExpr::IntLiteral(2), AstExpr::IntLiteral(3)) => {
+                                // Test passed
+                            },
+                            _ => panic!("Unexpected right operand of pair"),
+                        }
+                    },
+                    _ => panic!("Unexpected left operand of pair"),
+                }
+            },
+            _ => panic!("Unexpected AST structure"),
+        }
+    }
 }
